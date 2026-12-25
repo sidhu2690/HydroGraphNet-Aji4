@@ -42,7 +42,6 @@ def rollout_single_hydrograph(
     model.eval()
     g = initial_graph.to(device)
     release_seq: torch.Tensor = rollout_data["release"].to(device)        # type: ignore[assignment]
-    inflow_seq: torch.Tensor = rollout_data["inflow"].to(device)          # type: ignore[assignment]
     wd_gt_norm: torch.Tensor = rollout_data["water_depth_gt"]             # type: ignore[assignment]
     vol_gt_norm: torch.Tensor = rollout_data["volume_gt"]                 # type: ignore[assignment]
 
@@ -58,17 +57,14 @@ def rollout_single_hydrograph(
     min_vol_norm = (0.0 - vol_mean) / (vol_std + 1e-8)
 
     terrain_static = g.x[:, :9]                       # (N, 9)  Aji-4 statics
-    wd_win = g.x[:, 11 : 11 + K].clone()              # (N, K)
-    vol_win = g.x[:, 11 + K : 11 + 2 * K].clone()     # (N, K)
+    wd_win = g.x[:, 10 : 10 + K].clone()              # (N, K)
+    vol_win = g.x[:, 10 + K : 10 + 2 * K].clone()     # (N, K)
 
     pred_wd_norm_list: List[torch.Tensor] = []
     pred_vol_norm_list: List[torch.Tensor] = []
 
     for t in range(T_roll):
-        forcing_t = torch.stack(
-            [release_seq[t].expand(N), inflow_seq[t].expand(N)],
-            dim=1,
-        )  # (N, 2): dam release and reservoir inflow
+        forcing_t = release_seq[t].expand(N, 1)       # (N, 1): dam release
         x_in = torch.cat([terrain_static, forcing_t, wd_win, vol_win], dim=1)
         delta = model(x_in, g.edge_attr, g.edge_index)
 
@@ -137,7 +133,7 @@ def evaluate_dataset(
         step_rmse_curves.append(step_rmse)
 
         if compute_baselines:                     # persistence h(t) = h(t0), clamped at 0
-            last = np.maximum(0.0, g_init.x[:, 11 + test_dataset.n_time_steps - 1].numpy()
+            last = np.maximum(0.0, g_init.x[:, 10 + test_dataset.n_time_steps - 1].numpy()
                               * float(test_dataset.dynamic_stats["water_depth"]["std"])
                               + float(test_dataset.dynamic_stats["water_depth"]["mean"]))
             pers = np.repeat(last[None, :], gt_wd.shape[0], axis=0)
