@@ -143,7 +143,7 @@ def main() -> None:
         print(f"  Trainable params : {n_params:,} (0 KAN harmonics | 0 auxiliary loss terms)")
         print(f"  Mesh topology    : {train_ds.num_nodes:,} nodes | {train_ds._edge_index_t.shape[1]:,} directed edges")
         print(f"  Node features    : {train_ds.node_input_dim} "
-              f"(9 static + 2 forcing + 2*{train_ds.n_time_steps} history)")
+              f"(9 static + 1 forcing + 2*{train_ds.n_time_steps} history)")
         print(f"  Train windows    : {len(train_ds):,} across {len(train_ds.hydrograph_ids)} floods "
               f"(train.txt + {(cfg.get('val_ids_file') or 'none')})")
         onsets = np.array([train_ds.onset_for(h) for h in train_ds.hydrograph_ids])
@@ -208,6 +208,11 @@ def main() -> None:
 
     val_every = int(cfg.get("val_every_epochs", 5))
 
+    # GPU cooling breaks: pause cooldown_min after every cooldown_every_min of training.
+    cool_every = 60.0 * float(cfg.get("cooldown_every_min", 0))
+    cool_for = 60.0 * float(cfg.get("cooldown_min", 0))
+    t_cool = time.time()
+
     for epoch in range(start_epoch, epochs):
         if sampler is not None:
             sampler.set_epoch(epoch)
@@ -220,6 +225,20 @@ def main() -> None:
         for step_idx, graph in enumerate(loader):
             if max_steps is not None and step_idx >= int(max_steps):
                 break
+
+            if cool_every > 0 and step_idx % 50 == 0:
+                # rank 0 decides, so both GPUs pause at the same step
+                cool = torch.tensor([float(time.time() - t_cool >= cool_every)], device=device)
+                if is_ddp:
+                    dist.broadcast(cool, src=0)
+                if cool.item() > 0:
+                    if is_main:
+                        print(f"[{time.strftime('%d %b %H:%M')}] cooling break {cool_for / 60:.0f} min "
+                              f"(epoch {epoch + 1}, step {step_idx})", flush=True)
+                    time.sleep(cool_for)
+                    t_cool = time.time()
+                    if is_main:
+                        print(f"[{time.strftime('%d %b %H:%M')}] training again", flush=True)
 
             graph = graph.to(device, non_blocking=True)
             assert graph.y is not None
