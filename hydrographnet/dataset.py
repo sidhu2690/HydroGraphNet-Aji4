@@ -1,24 +1,3 @@
-"""Aji-4 dam dataset loader for KAN-free HydroGraphNet.
-
-Derived from the White River (Zenodo 15491288) loader in this repository; only the
-dataset-specific parts changed (see ``docs/CHANGES.md`` for the full diff):
-
-  1. **Feature set.** No infiltration (``M80_IP`` is all zeros in Aji-4) and no
-     precipitation (``M80_Pr`` is all zeros and no rain falls on the mesh). Node input
-     is ``9 + 2 + 2*K`` = **15 at K=2** (2 XY + 7 statics + 2 forcings + 2*K history).
-  2. **Two forcings, not one.** ``release`` (``M80_US_InF``: dam -> flood plain) and
-     ``inflow`` (``reservoir_inflow_hourly.csv``: catchment -> reservoir). In White River
-     the single ``US_InF`` channel played the role of both.
-  3. **Window.** White River kept ``[0 : argmax(Q)+25]``. Aji-4's global release maximum
-     is the start-up burst (row 1) in 42 % of floods, so that rule keeps the wrong part
-     of the series. Here the window starts at the flood's own burst onset
-     (``skip="auto"``) or a fixed row, and runs to the end of the record.
-  4. **Memory.** 272 floods x 2 fields x 181 x 15,990 does not fit in RAM. Arrays are
-     cached as ``float32`` and memory-mapped; the ASCII ``.npz`` cache of the original is
-     dropped because it would need 6.3 GB of decompression per epoch.
-  5. **Splits.** Train and test only (no validation), and ``train`` here can be pointed at
-     any id list, so train+val can be pooled into one training set.
-"""
 
 from __future__ import annotations
 
@@ -39,14 +18,13 @@ from .graph import GraphData
 
 STATIC_NORM_STATS_FILE = "static_norm_stats.json"
 DYNAMIC_NORM_STATS_FILE = "dynamic_norm_stats.json"
-RESERVOIR_INFLOW_FILE = "reservoir_inflow_hourly.csv"
 CACHE_VERSION = 1
 
 # Aji-4 has no infiltration (IP is all zeros) and no rain on the mesh (Pr is all zeros).
 STATIC_FEATURES = ["CA", "CE", "CS", "A", "CU", "N", "FA"]
 STATIC_KEYS = ["xy_coords", "area", "elevation", "slope", "aspect",
                "curvature", "manning", "flow_accum"]
-FORCING_KEYS = ["release", "inflow"]
+FORCING_KEYS = ["release"]
 DYNAMIC_KEYS = ["water_depth", "volume"] + FORCING_KEYS
 
 
@@ -89,23 +67,21 @@ class _MmapCache:
 class HydroGraphDataset(Dataset):
     """Dataset for 2D flood forecasting on the Aji-4 dam mesh.
 
-    Node feature layout (``9 + 2 + 2 * n_time_steps`` = **15** columns at ``K=2``):
+    Node feature layout (``9 + 1 + 2 * n_time_steps`` = **14** columns at ``K=2``):
       - ``[0:2]``               : normalized ``(x, y)`` cell-centre coordinates (UTM 42N)
       - ``[2:9]``               : normalized area, elevation, slope, aspect, curvature,
                                   Manning's n, flow accumulation
                                   (``M80_CA, CE, CS, A, CU, N, FA``)
-      - ``[9:11]``              : normalized ``[release[t], inflow[t]]``
-                                  ``release`` = dam -> flood plain (``M80_US_InF``)
-                                  ``inflow``  = catchment -> reservoir (``reservoir_inflow_hourly.csv``)
-      - ``[11:11+K]``           : normalized water-depth history ``[t-K .. t-1]``
-      - ``[11+K:11+2*K]``       : normalized volume history ``[t-K .. t-1]``
+      - ``[9:10]``              : normalized ``release[t]``, dam -> flood plain (``M80_US_InF``)
+      - ``[10:10+K]``           : normalized water-depth history ``[t-K .. t-1]``
+      - ``[10+K:10+2*K]``       : normalized volume history ``[t-K .. t-1]``
 
     Target ``y`` layout (``2`` columns):
       - ``[wd[t] - wd[t-1], vol[t] - vol[t-1]]`` (normalized increments)
 
     Dropped relative to the White River loader: ``infiltration`` (``M80_IP`` is identically
     zero) and ``precipitation`` (``M80_Pr`` is identically zero; no rain on the mesh).
-    Added: reservoir inflow, absent from White River. Elapsed hour is intentionally excluded.
+    Reservoir inflow and elapsed hour are intentionally excluded.
     """
 
     def __init__(
@@ -163,7 +139,6 @@ class HydroGraphDataset(Dataset):
         self._mmaps = _MmapCache(mmap_cache_size)
         self._onset: Dict[str, int] = {}
         self._lengths: Dict[str, int] = {}
-        self._reservoir_inflow: Dict[str, np.ndarray] = {}
 
         self.static_stats: Dict[str, dict] = {}
         self.dynamic_stats: Dict[str, dict] = {}
@@ -201,7 +176,7 @@ class HydroGraphDataset(Dataset):
         return None
 
     STATIC_WIDTH = 9          # 2 XY + 7 terrain/land-cover
-    NUM_FORCINGS = 2          # release, reservoir inflow
+    NUM_FORCINGS = 1          # release
 
     @property
     def node_input_dim(self) -> int:
@@ -366,46 +341,6 @@ class HydroGraphDataset(Dataset):
         row = min_row + (int(near[0]) if near.size else int(np.argmin(win)))
         return int(min(max(row, min_row), max_row))
 
-    # --------------------------------------------------------------- reservoir
-    def _load_reservoir_inflow(self) -> Dict[str, np.ndarray]:
-        """Catchment -> reservoir inflow, m3/s, hourly, closed with the final value.
-
-        ``reservoir_inflow_hourly.csv`` is long format ``flood,hour,inflow_m3s`` covering
-        hours 0-100. It is interpolated onto the model's 30-minute row grid and extended
-        past its last sample with the final value (the recession tail is flat).
-        """
-        if self._reservoir_inflow:
-            return self._reservoir_inflow
-        path = self.data_dir / RESERVOIR_INFLOW_FILE
-        if not path.is_file():
-            raise FileNotFoundError(
-                f"{path} missing - Aji-4 needs both forcings (release and reservoir inflow)"
-            )
-        import csv as _csv
-
-        per: Dict[str, List[Tuple[float, float]]] = {}
-        with path.open() as fh:
-            for row in _csv.DictReader(fh):
-                if row["flood"] not in self.hydrograph_ids:
-                    continue
-                per.setdefault(row["flood"], []).append(
-                    (float(row["hour"]), float(row["inflow_m3s"]))
-                )
-        self._reservoir_inflow = {
-            hid: np.asarray(sorted(pts), dtype=np.float64) for hid, pts in per.items()
-        }
-        return self._reservoir_inflow
-
-    def reservoir_inflow_series(self, hid: str, n_rows: int) -> np.ndarray:
-        """Reservoir inflow sampled on the model's row grid (hours 0, 0.5 .. )."""
-        table = self._load_reservoir_inflow().get(hid)
-        hours = np.arange(n_rows, dtype=np.float64) * self.delta_t / 3600.0
-        if table is None or table.shape[0] == 0:
-            return np.zeros(n_rows, dtype=np.float32)
-        return np.interp(
-            hours, table[:, 0], table[:, 1], left=table[0, 1], right=table[-1, 1]
-        ).astype(np.float32)
-
     # ------------------------------------------------------------------ cache
     @property
     def cache_dir(self) -> Path:
@@ -421,7 +356,6 @@ class HydroGraphDataset(Dataset):
             "water_depth": base / f"{self.prefix}_{hid}_wd.npy",
             "volume": base / f"{self.prefix}_{hid}_v.npy",
             "release": base / f"{self.prefix}_{hid}_q.npy",
-            "inflow": base / f"{self.prefix}_{hid}_qi.npy",
         }
 
     def _build_cache(self, hid: str) -> None:
@@ -435,17 +369,13 @@ class HydroGraphDataset(Dataset):
         q_raw = _fast_load_txt(self.data_dir / f"{self.prefix}_US_InF_{hid}.txt")
         rel = q_raw[s0:: self.interval, 1] if q_raw.ndim == 2 else q_raw[s0:: self.interval]
         n = int(min(wd.shape[0], vol.shape[0], rel.shape[0]))
-        inflow = self.reservoir_inflow_series(hid, n_rows=181)[s0:: self.interval][:n]
-        if inflow.shape[0] < n:                      # extend with the final value
-            inflow = np.concatenate([inflow, np.full(n - inflow.shape[0], inflow[-1], np.float32)])
         paths["water_depth"].parent.mkdir(parents=True, exist_ok=True)
         np.save(paths["water_depth"], np.ascontiguousarray(wd[:n], dtype=np.float32))
         np.save(paths["volume"], np.ascontiguousarray(vol[:n], dtype=np.float32))
         np.save(paths["release"], np.ascontiguousarray(rel[:n], dtype=np.float32))
-        np.save(paths["inflow"], np.ascontiguousarray(inflow[:n], dtype=np.float32))
 
     def _load_single_hydrograph(self, hid: str) -> Dict[str, np.ndarray]:
-        """Return the kept window of one flood: depth, volume, release, inflow."""
+        """Return the kept window of one flood: depth, volume, release."""
         if self.use_cache:
             self._build_cache(hid)
             cached = self._mmaps.get(hid, self._cache_paths(hid))
@@ -463,17 +393,10 @@ class HydroGraphDataset(Dataset):
             rel = np.asarray(rel, dtype=np.float32)
 
         n = int(min(wd.shape[0], vol.shape[0], rel.shape[0]))
-        # reservoir inflow on the *original* row grid, then the same slice/stride
-        inflow = self.reservoir_inflow_series(hid, n_rows=181)[self.onset_for(hid) :: self.interval][:n]
-        if inflow.shape[0] < n:                                   # pad with last value
-            inflow = np.concatenate(
-                [inflow, np.full(n - inflow.shape[0], inflow[-1], np.float32)]
-            )
         return {
             "water_depth": wd[:n],
             "volume": vol[:n],
             "release": rel[:n].astype(np.float32),
-            "inflow": inflow[:n].astype(np.float32),
         }
 
     def _process(self) -> None:
@@ -631,14 +554,13 @@ class HydroGraphDataset(Dataset):
     def _forcing(
         self, arrays: Dict[str, np.ndarray], t: int, N: int
     ) -> np.ndarray:
-        """``(N, 2)`` normalised forcing block: release and reservoir inflow."""
-        out = np.empty((N, 2), dtype=np.float32)
+        """``(N, 1)`` normalised forcing block: release."""
+        out = np.empty((N, 1), dtype=np.float32)
         out[:, 0] = self._norm("release", float(arrays["release"][t]))
-        out[:, 1] = self._norm("inflow", float(arrays["inflow"][t]))
         return out
 
     def _arrays(self, hydro_idx: int) -> Dict[str, np.ndarray]:
-        """Depth/volume/release/inflow for one flood, via the LRU mmap cache."""
+        """Depth/volume/release for one flood, via the LRU mmap cache."""
         hid = str(self.dynamic_data[hydro_idx]["hydro_id"])
         if not self.use_cache:                                   # tiny runs only
             return self._load_single_hydrograph(hid)
@@ -699,8 +621,6 @@ class HydroGraphDataset(Dataset):
             "hydro_id": dyn["hydro_id"],
             "release": torch.from_numpy(np.ascontiguousarray(
                 self._norm("release", np.asarray(arrays["release"][K : K + R])))),
-            "inflow": torch.from_numpy(np.ascontiguousarray(
-                self._norm("inflow", np.asarray(arrays["inflow"][K : K + R])))),
             "water_depth_gt": torch.from_numpy(np.ascontiguousarray(wd_all[K : K + R])),
             "volume_gt": torch.from_numpy(np.ascontiguousarray(vol_all[K : K + R])),
         }
